@@ -39,7 +39,7 @@ CFG = {
     "telnyx_public_key": os.getenv("TELNYX_PUBLIC_KEY", ""),
     "openrouter_api_key": os.getenv("OPENROUTER_API_KEY", ""),
     "or_base": os.getenv("OPENROUTER_BASE", "https://openrouter.ai/api/v1").rstrip("/"),
-    "stt_model": os.getenv("STT_MODEL", "microsoft/mai-transcribe-2"),
+    "stt_model": os.getenv("STT_MODEL", "microsoft/mai-transcribe-2.5"),
     "tts_model": os.getenv("TTS_MODEL", "x-ai/grok-voice-tts-1.0"),
     "tts_voice": os.getenv("TTS_VOICE", "ara"),
     "llm_model": os.getenv("LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017:nitro"),
@@ -225,9 +225,22 @@ async def _stt(mulaw: bytes) -> str:
     body = {"model": CFG["stt_model"],
             "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"},
             "language": "en"}
+    # A 429 here is our OpenRouter account's Azure quota, not an outage. Measured
+    # 2026-12-03: roughly 1 in 3 single calls throttles even at 3s spacing, and a
+    # retry honouring Retry-After recovered 6 of 6. Without this the line goes deaf
+    # mid-call, because a failed STT turn is a dropped turn.
     async with httpx.AsyncClient(timeout=45) as c:
-        r = await c.post(f"{CFG['or_base']}/audio/transcriptions",
-                         headers={"Authorization": f"Bearer {CFG['openrouter_api_key']}"}, json=body)
+        r = None
+        for attempt in range(3):
+            r = await c.post(f"{CFG['or_base']}/audio/transcriptions",
+                             headers={"Authorization": f"Bearer {CFG['openrouter_api_key']}"}, json=body)
+            if r.status_code != 429:
+                r.raise_for_status()
+                return (r.json().get("text") or "").strip()
+            wait = min(float(r.headers.get("Retry-After") or 1), 2.0)
+            LOG.warning("stt 429 (attempt %d/3), retrying in %.1fs", attempt + 1, wait)
+            if attempt < 2:
+                await asyncio.sleep(wait)
         r.raise_for_status()
         return (r.json().get("text") or "").strip()
 
