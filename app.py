@@ -40,6 +40,7 @@ CFG = {
     "openrouter_api_key": os.getenv("OPENROUTER_API_KEY", ""),
     "or_base": os.getenv("OPENROUTER_BASE", "https://openrouter.ai/api/v1").rstrip("/"),
     "stt_model": os.getenv("STT_MODEL", "microsoft/mai-transcribe-2.5"),
+    "stt_fallback_model": os.getenv("STT_FALLBACK_MODEL", "x-ai/grok-stt-2.0"),
     "tts_model": os.getenv("TTS_MODEL", "x-ai/grok-voice-tts-1.0"),
     "tts_voice": os.getenv("TTS_VOICE", "ara"),
     "llm_model": os.getenv("LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017:nitro"),
@@ -222,27 +223,32 @@ def _wav_from_mulaw(mulaw: bytes) -> bytes:
 
 async def _stt(mulaw: bytes) -> str:
     wav = _wav_from_mulaw(mulaw)
-    body = {"model": CFG["stt_model"],
-            "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"},
-            "language": "en"}
-    # A 429 here is our OpenRouter account's Azure quota, not an outage. Measured
-    # 2026-12-03: roughly 1 in 3 single calls throttles even at 3s spacing, and a
-    # retry honouring Retry-After recovered 6 of 6. Without this the line goes deaf
-    # mid-call, because a failed STT turn is a dropped turn.
+    audio = {"input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"},
+             "language": "en"}
+    # MAI-Transcribe is the default, but Azure throttles it in bursts: measured 2026-12-03,
+    # 2 of 6 single calls succeeded at 10s spacing on BOTH 2.5 and 2.0, while grok-stt-2.0
+    # answered 4 of 4 in the same window. A failed STT call is a dropped caller turn
+    # (verdict_empty), read as silence, so a throttle retries briefly and then falls back
+    # to grok rather than going deaf. Both are $0.10/audio-hour; the fallback is logged.
     async with httpx.AsyncClient(timeout=45) as c:
         r = None
-        for attempt in range(3):
-            r = await c.post(f"{CFG['or_base']}/audio/transcriptions",
-                             headers={"Authorization": f"Bearer {CFG['openrouter_api_key']}"}, json=body)
-            if r.status_code != 429:
-                r.raise_for_status()
-                return (r.json().get("text") or "").strip()
-            wait = min(float(r.headers.get("Retry-After") or 1), 2.0)
-            LOG.warning("stt 429 (attempt %d/3), retrying in %.1fs", attempt + 1, wait)
-            if attempt < 2:
-                await asyncio.sleep(wait)
+        for model in (CFG["stt_model"], CFG["stt_fallback_model"]):
+            for attempt in (1, 2):
+                r = await c.post(f"{CFG['or_base']}/audio/transcriptions",
+                                 headers={"Authorization": f"Bearer {CFG['openrouter_api_key']}"},
+                                 json={"model": model, **audio})
+                if r.status_code == 200:
+                    if model != CFG["stt_model"]:
+                        LOG.warning("stt fell back to %s after throttling", model)
+                    return (r.json().get("text") or "").strip()
+                if r.status_code != 429:
+                    r.raise_for_status()
+                wait = min(float(r.headers.get("Retry-After") or 1), 2.0)
+                LOG.warning("stt 429 on %s (attempt %d/2), waiting %.1fs", model, attempt, wait)
+                if attempt == 1:
+                    await asyncio.sleep(wait)
         r.raise_for_status()
-        return (r.json().get("text") or "").strip()
+        return ""
 
 
 def _reasoning_param() -> dict:
