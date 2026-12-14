@@ -8,7 +8,7 @@ sentence.
 """
 import sys
 
-from turn import TurnState, looks_complete
+from turn import TurnState, looks_complete, mp3_duration_ms, trim_interrupted
 
 CHUNK_MS = 20
 LOUD, QUIET = 700, 60          # RMS levels either side of the 500 threshold
@@ -31,6 +31,7 @@ class Harness:
         self.passes = 0
         self.barges = 0
         self.cancels = 0
+        self.idle_events = 0
         self.in_flight = False
         self.hold_first_pass = hold_first_pass
         self.last_text = ""
@@ -84,6 +85,8 @@ class Harness:
                     self.start_pass(act["force"])
                 elif act["type"] == "force_reply":
                     self.forced_reply()
+                elif act["type"] == "idle_checkin":
+                    self.idle_events += 1
 
 
 def check(name, got, want):
@@ -168,6 +171,64 @@ h.feed(1800, QUIET)          # completes the thought -> gate says DONE
 check("  one reply", len(h.replies), 1)
 check("  transcript stitched across the pause", h.replies[0] if h.replies else None,
       "I wanted to ask about the voice line")
+
+print("\nscenario H: caller speaks while the reply is still being generated -> superseded")
+h = Harness(texts=["what time is it?"])
+h.feed(300, LOUD)
+h.feed(1200, QUIET)          # DONE: verdict_reply sets playing (generation owns the turn)
+check("  reply decided", len(h.replies), 1)
+epoch = h.s.epoch
+h.feed(100, LOUD)            # caller resumes during LLM/TTS
+check("  generation epoch bumped", h.s.superseded(epoch), True)
+check("  barge-in signalled for the playing flag", h.barges, 1)
+
+print("\nscenario I: idle check-in fires after the reply ends and the line goes quiet")
+s = TurnState(idle_checkin_ms=1000, idle_max=1)
+acts = []
+s.playing = True             # the greeting / last reply is on the wire
+for lv, chunk in frames(1500, QUIET):
+    acts.extend(a["type"] for a in s.push(lv, chunk))
+check("  no check-in while audio is playing", acts.count("idle_checkin"), 0)
+s.verdict_reply()
+s.playback_started()
+acts = []
+for lv, chunk in frames(1500, QUIET):
+    acts.extend(a["type"] for a in s.push(lv, chunk))
+check("  no check-in while the reply plays", acts.count("idle_checkin"), 0)
+s.playback_finished()
+acts = []
+for lv, chunk in frames(900, QUIET):
+    acts.extend(a["type"] for a in s.push(lv, chunk))
+check("  no check-in before the window", acts.count("idle_checkin"), 0)
+for lv, chunk in frames(120, QUIET):
+    acts.extend(a["type"] for a in s.push(lv, chunk))
+check("  one check-in at the window", acts.count("idle_checkin"), 1)
+check("  check-in claims the pass", s.in_pass, True)
+for lv, chunk in frames(3000, QUIET):
+    acts.extend(a["type"] for a in s.push(lv, chunk))
+check("  no repeat past the max", acts.count("idle_checkin"), 1)
+
+print("\nscenario J: speech during a check-in cancels it like any reply in flight")
+s = TurnState(idle_checkin_ms=500, idle_max=1)
+for lv, chunk in frames(500, QUIET):
+    s.push(lv, chunk)
+epoch = s.epoch
+acts = []
+for lv, chunk in frames(20, LOUD):
+    acts.extend(a["type"] for a in s.push(lv, chunk))
+check("  check-in cancelled", "cancel" in acts, True)
+check("  epoch bumped", s.superseded(epoch), True)
+
+print("\nscenario K: mp3 duration and interrupted-reply trimming")
+frame = bytes.fromhex("fff3c4c4") + b"\x00" * (384 - 4)   # MPEG2 L3, 128kbps, 24kHz
+check("  55 frames = 1320 ms", mp3_duration_ms(frame * 55), 1320)
+check("  non-mp3 buffer reads as 0", mp3_duration_ms(b"not audio at all"), 0)
+check("  nearly finished reply is kept whole",
+      trim_interrupted("one two three four", 0.95), "one two three four")
+check("  half-heard reply keeps its spoken prefix",
+      trim_interrupted("one two three four five six", 0.5),
+      "one two three [interrupted]")
+check("  nothing heard drops the message", trim_interrupted("one two three four", 0.01), None)
 
 print()
 if FAILURES:

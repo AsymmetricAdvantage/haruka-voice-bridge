@@ -31,6 +31,9 @@ Telnyx media stream ──> µ-law 8kHz ──> WAV(PCM16) ──> STT (OpenRout
 | `STT_MODEL` / `TTS_MODEL` / `TTS_VOICE` / `LLM_MODEL` | Model selection. Defaults: `microsoft/mai-transcribe-2.5`, `x-ai/grok-voice-tts-1.0`, `ara`, `deepseek/deepseek-v4.1-flash-1214:nitro`. |
 | `STREAM_AUTH_TOKEN` | Passed to Telnyx as `stream_auth_token`; also checked as `?token=` on the media socket. |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Optional. Forwards inbound SMS to a chat. |
+| `STT_KEYTERMS` | Optional. Names to bias STT, JSON array or CSV, sent as OpenRouter's `keyterms` (plural; singular is ignored). |
+| `TTS_REPLACE` | Optional JSON map of pronunciation substitutions, sent to TTS as `replace` (e.g. `{"Haruka":"Ha-roo-ka"}`). |
+| `IDLE_CHECKIN_MS` / `IDLE_MAX_CHECKINS` / `IDLE_LINE` | Optional. After a reply ends and the line is quiet for this long, speak a scripted re-engagement (default 20000ms, once, "Hey, still there?"). `0` disables. |
 
 ## Security posture
 
@@ -44,5 +47,12 @@ Telnyx media stream ──> µ-law 8kHz ──> WAV(PCM16) ──> STT (OpenRout
 ## Notes
 
 - Latency today is roughly 2-4s per turn because STT is a batch round trip. Moving to a
-  streaming STT socket and `stream_bidirectional_mode: rtp` is the next optimization.
-- Interrupting Haruka mid-sentence triggers `clear`, which flushes queued audio immediately.
+  streaming STT socket (xAI direct `wss://api.x.ai/v1/stt` with `smart_turn`) and
+  `stream_bidirectional_mode: rtp` is the next optimization. OpenRouter has no streaming
+  transcription, so that step needs an xAI API key on the bridge.
+- Interrupting Haruka mid-sentence triggers `clear`, which flushes queued audio immediately,
+  and trims the assistant message in history to the part the caller actually heard.
+- History and greeting state live per `call_control_id` (`CALL_SESSIONS`), so a Telnyx
+  media reconnect resumes the conversation instead of starting over.
+- A scripted idle check-in fires after `IDLE_CHECKIN_MS` of silence following a reply.
+- The OpenRouter STT endpoint is batch-only; `keyterms` (plural) is the supported field.

@@ -68,6 +68,60 @@ those things, but any real action waits for a separate confirmation from David o
 
 app = FastAPI(title="haruka-voice-bridge")
 LIVE_CALLS: Dict[str, float] = {}   # call_control_id -> created_at
+# Per-call conversation state that must outlive the media socket. Telnyx reconnects to
+# the same stream_url after a dropped connection and sends a fresh `start` frame with the
+# same call_control_id; without this the bridge would lose the conversation and greet
+# again. Pruned on hangup and by age.
+CALL_SESSIONS: Dict[str, Dict[str, Any]] = {}
+SESSION_TTL_S = 3600
+
+_TTS_REPLACE: Optional[dict] = None
+_STT_KEYTERMS: Optional[list] = None
+
+
+def _tts_replace() -> dict:
+    """Pronunciation substitutions sent to TTS as xAI's `replace` field.
+
+    TTS_REPLACE is a JSON object, e.g. {"Haruka": "Ha-roo-ka"}. Empty or invalid means
+    no substitutions. Parsed once: env only changes on a redeploy.
+    """
+    global _TTS_REPLACE
+    if _TTS_REPLACE is None:
+        _TTS_REPLACE = {}
+        raw = (os.getenv("TTS_REPLACE") or "").strip()
+        if raw:
+            try:
+                value = json.loads(raw)
+                if isinstance(value, dict) and all(
+                        isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+                    _TTS_REPLACE = value
+                else:
+                    LOG.warning("TTS_REPLACE must be a JSON object of strings; ignoring it")
+            except json.JSONDecodeError:
+                LOG.warning("TTS_REPLACE is not valid JSON; ignoring it")
+    return _TTS_REPLACE
+
+
+def _stt_keyterms() -> list:
+    """Key terms for STT (product names, people). STT_KEYTERMS is JSON or CSV.
+
+    Both configured models accept OpenRouter's `keyterms` array (plural). A singular
+    `keyterm` field is silently ignored, so the plural is what has to be sent.
+    """
+    global _STT_KEYTERMS
+    if _STT_KEYTERMS is None:
+        _STT_KEYTERMS = []
+        raw = (os.getenv("STT_KEYTERMS") or "").strip()
+        if raw:
+            try:
+                value = json.loads(raw) if raw.startswith("[") else [p.strip() for p in raw.split(",")]
+                if isinstance(value, list):
+                    _STT_KEYTERMS = [str(t).strip() for t in value if str(t).strip()]
+                else:
+                    LOG.warning("STT_KEYTERMS must be a JSON array or CSV; ignoring it")
+            except json.JSONDecodeError:
+                LOG.warning("STT_KEYTERMS is not valid JSON or CSV; ignoring it")
+    return _STT_KEYTERMS
 
 
 # ---------------------------------------------------------------- signatures
@@ -115,11 +169,16 @@ async def telnyx_events(request: Request):
     if etype == "call.initiated":
         if ccid:
             LIVE_CALLS[ccid] = time.time()
+            # Drop session records for calls whose hangup never arrived.
+            cutoff = time.time() - SESSION_TTL_S
+            for stale in [k for k, v in CALL_SESSIONS.items() if v.get("last_seen", 0) < cutoff]:
+                CALL_SESSIONS.pop(stale, None)
         LOG.info("call.initiated %s %s->%s", ccid, payload.get("from"), payload.get("to"))
     elif etype == "call.answered":
         LOG.info("call.answered %s", ccid)
     elif etype == "call.hangup":
         LIVE_CALLS.pop(ccid, None)
+        CALL_SESSIONS.pop(ccid, None)
         LOG.info("call.hangup %s cause=%s", ccid, payload.get("hangup_cause"))
     elif etype == "message.received":
         frm = (payload.get("from") or {}).get("phone_number")
@@ -225,6 +284,9 @@ async def _stt(mulaw: bytes) -> str:
     wav = _wav_from_mulaw(mulaw)
     audio = {"input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"},
              "language": "en"}
+    keyterms = _stt_keyterms()
+    if keyterms:
+        audio["keyterms"] = keyterms
     # MAI-Transcribe is the default, but Azure throttles it in bursts: measured 2026-12-03,
     # 2 of 6 single calls succeeded at 10s spacing on BOTH 2.5 and 2.0, while grok-stt-2.0
     # answered 4 of 4 in the same window. A failed STT call is a dropped caller turn
@@ -291,6 +353,9 @@ async def _llm(history: list) -> str:
 async def _tts(text: str) -> bytes:
     body = {"model": CFG["tts_model"], "input": text, "voice": CFG["tts_voice"],
             "response_format": "mp3", "language": "en"}
+    replace = _tts_replace()
+    if replace:
+        body["replace"] = replace
     async with httpx.AsyncClient(timeout=60) as c:
         r = await c.post(f"{CFG['or_base']}/audio/speech",
                          headers={"Authorization": f"Bearer {CFG['openrouter_api_key']}"}, json=body)
@@ -300,7 +365,7 @@ async def _tts(text: str) -> bytes:
 
 # Turn-taking lives in turn.py so it can be tested without a phone call. Imported here
 # rather than at the top of the file to keep this one contiguous change.
-from turn import GATE_SYSTEM, TurnState, looks_complete
+from turn import GATE_SYSTEM, TurnState, looks_complete, mp3_duration_ms, trim_interrupted
 
 
 async def _gate_verdict(text: str) -> bool:
@@ -361,6 +426,37 @@ async def media_ws(ws: WebSocket):
     started = time.time()
     state = TurnState()
     turn_task: Optional[asyncio.Task] = None
+    # What is currently playing on the wire (or was last handed to Telnyx), so a barge-in
+    # can trim the assistant message to the part the caller actually heard.
+    playback: Dict[str, Any] = {"index": None, "text": "", "started": 0.0, "duration_ms": 0}
+
+    def note_playback(history_index: int, text: str, mp3: bytes) -> None:
+        playback.update({"index": history_index, "text": text,
+                         "started": time.monotonic(),
+                         "duration_ms": mp3_duration_ms(mp3)})
+
+    def clear_playback() -> None:
+        playback.update({"index": None, "text": "", "started": 0.0, "duration_ms": 0})
+
+    def trim_interrupted_reply() -> None:
+        """Keep history honest when the caller talks over a reply (OpenAI's truncate).
+
+        The model must not believe it said the part the caller never heard. Cut the
+        assistant message where playback had reached, or drop it if nothing was heard.
+        """
+        idx = playback.get("index")
+        dur = playback.get("duration_ms") or 0
+        if idx is None or dur <= 0 or idx >= len(history):
+            return
+        fraction = (time.monotonic() - playback["started"]) * 1000.0 / dur
+        trimmed = trim_interrupted(playback.get("text", ""), fraction)
+        if trimmed is None:
+            history.pop(idx)
+            LOG.info("barge-in at ~%d%%: unheard reply dropped from history", int(fraction * 100))
+        elif trimmed != playback.get("text"):
+            history[idx] = {"role": "assistant", "content": trimmed}
+            LOG.info("barge-in at ~%d%%: history trimmed to %r", int(fraction * 100),
+                     trimmed[:140])
 
     async def run_turn(epoch: int, audio: bytes, held: str, force: bool,
                        pre_text: Optional[str] = None) -> None:
@@ -369,6 +465,7 @@ async def media_ws(ws: WebSocket):
         `pre_text` is set when the utterance is already fully transcribed (a held utterance
         the caller never continued), so there is no new audio to send through STT.
         """
+        user_added = False
         try:
             if pre_text is not None:
                 text, full = pre_text, pre_text
@@ -399,11 +496,13 @@ async def media_ws(ws: WebSocket):
                     return
             state.verdict_reply()
             history.append({"role": "user", "content": full})
+            user_added = True
             try:
                 reply = await _llm(history)
             except Exception as exc:
                 LOG.warning("llm failed: %s", exc)
                 history.pop()
+                user_added = False
                 state.playback_finished()
                 return
             if state.superseded(epoch):
@@ -412,20 +511,29 @@ async def media_ws(ws: WebSocket):
                 # answers the full new utterance.
                 LOG.info("reply dropped, caller resumed: %s", reply[:120])
                 history.pop()
+                user_added = False
                 state.playback_finished()
                 return
-            history.append({"role": "assistant", "content": reply})
             LOG.info("replying: %s", reply[:300])
             try:
                 mp3 = await _tts(reply)
             except Exception as exc:
                 LOG.warning("tts failed: %s", exc)
+                history.pop()
+                user_added = False
                 state.playback_finished()
                 return
             if state.superseded(epoch):
                 LOG.info("reply dropped after synthesis, caller resumed")
+                history.pop()
+                user_added = False
                 state.playback_finished()
                 return
+            # Append only once the audio exists: a pass cancelled mid-synthesis leaves no
+            # phantom assistant turn in the history.
+            history.append({"role": "assistant", "content": reply})
+            user_added = False
+            note_playback(len(history) - 1, reply, mp3)
             state.playback_started()
             await ws.send_text(json.dumps({"event": "media", "media": {
                 "payload": base64.b64encode(mp3).decode()}}))
@@ -433,10 +541,41 @@ async def media_ws(ws: WebSocket):
                                            "mark": {"name": "speech-end"}}))
         except asyncio.CancelledError:
             LOG.info("turn cancelled: caller spoke over generation")
+            if user_added and history and history[-1] == {"role": "user", "content": full}:
+                history.pop()
             state.playback_finished()
             raise
         except Exception as exc:
             LOG.warning("turn failed: %s", exc)
+            state.verdict_empty()
+
+    async def run_idle_checkin(epoch: int, line: str) -> None:
+        """Scripted re-engagement after the caller has gone quiet (Grok's idle_timeout_ms)."""
+        added = False
+        try:
+            if state.superseded(epoch):
+                state.verdict_empty()
+                return
+            state.verdict_reply()
+            history.append({"role": "assistant", "content": line})
+            added = True
+            mp3 = await _tts(line)
+            if state.superseded(epoch):
+                history.pop()
+                state.playback_finished()
+                LOG.info("idle check-in dropped, caller spoke first")
+                return
+            note_playback(len(history) - 1, line, mp3)
+            await ws.send_text(json.dumps({"event": "media", "media": {
+                "payload": base64.b64encode(mp3).decode()}}))
+            await ws.send_text(json.dumps({"event": "mark", "mark": {"name": "idle-end"}}))
+        except asyncio.CancelledError:
+            if added and history and history[-1] == {"role": "assistant", "content": line}:
+                history.pop()
+            state.playback_finished()
+            raise
+        except Exception as exc:
+            LOG.warning("idle check-in failed: %s", exc)
             state.verdict_empty()
 
     try:
@@ -451,13 +590,27 @@ async def media_ws(ws: WebSocket):
                     LOG.warning("media socket rejected: unknown call %s, no valid token", call_id)
                     await ws.close(code=1008)
                     return
+                sess: Optional[Dict[str, Any]] = None
                 if call_id:
                     LIVE_CALLS.setdefault(call_id, time.time())
+                    # Telnyx re-dials the same stream_url on a drop and sends `start`
+                    # again for the same call. Resume the conversation instead of
+                    # starting over (and greeting again).
+                    sess = CALL_SESSIONS.setdefault(call_id, {"history": [], "greeted": False,
+                                                              "last_seen": time.time()})
+                    sess["last_seen"] = time.time()
+                    if sess["history"]:
+                        LOG.info("media reconnected call=%s: resuming %d history items",
+                                 call_id, len(sess["history"]))
+                    history = sess["history"]
+                    state = TurnState()
                 # While a media stream is active, speak/playback commands are refused
                 # (error 90045), so the opening line has to travel over this socket as
                 # an mp3 frame like every other utterance.
                 greet = os.getenv("GREETING", "").strip()
-                if greet and call_id:
+                if greet and call_id and sess is not None and not sess.get("greeted"):
+                    sess["greeted"] = True
+
                     async def _greet(text: str) -> None:
                         try:
                             state.playback_started()
@@ -481,6 +634,8 @@ async def media_ws(ws: WebSocket):
                 for act in state.push(level, pcm_chunk):
                     kind = act["type"]
                     if kind == "barge_in":
+                        trim_interrupted_reply()
+                        clear_playback()
                         await ws.send_text(json.dumps({"event": "clear"}))
                     elif kind == "cancel":
                         if turn_task and not turn_task.done():
@@ -495,7 +650,15 @@ async def media_ws(ws: WebSocket):
                         epoch, full = state.begin_forced_pass()
                         turn_task = asyncio.create_task(
                             run_turn(epoch, b"", "", True, pre_text=full))
+                    elif kind == "idle_checkin":
+                        line = (os.getenv("IDLE_LINE", "Hey, still there?") or "").strip()
+                        if line:
+                            turn_task = asyncio.create_task(
+                                run_idle_checkin(act.get("epoch", state.epoch), line))
+                        else:
+                            state.verdict_empty()
             elif ev == "mark":
+                clear_playback()
                 state.playback_finished()
             elif ev == "dtmf":
                 LOG.info("dtmf %s", msg.get("dtmf", {}).get("digit"))
