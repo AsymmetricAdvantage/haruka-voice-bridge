@@ -43,7 +43,7 @@ CFG = {
     "stt_fallback_model": os.getenv("STT_FALLBACK_MODEL", "x-ai/grok-stt-2.0"),
     "tts_model": os.getenv("TTS_MODEL", "x-ai/grok-voice-tts-1.0"),
     "tts_voice": os.getenv("TTS_VOICE", "ara"),
-    "llm_model": os.getenv("LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017:nitro"),
+    "llm_model": os.getenv("LLM_MODEL", "deepseek/deepseek-v4.1-flash-1214:nitro"),
     "stream_auth_token": os.getenv("STREAM_AUTH_TOKEN", ""),
     "telegram_token": os.getenv("TELEGRAM_BOT_TOKEN", ""),
     "telegram_chat": os.getenv("TELEGRAM_CHAT_ID", ""),
